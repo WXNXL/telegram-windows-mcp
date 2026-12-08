@@ -1,116 +1,109 @@
-# Telegram MCP для Windows (без Dictator и без Mac)
+**English** | [Русский](README.ru.md)
 
-MCP-сервер, который даёт ИИ-агенту в OpenCode (и любому другому
-MCP-клиенту) доступ к **твоему личному Telegram-аккаунту** напрямую по
-MTProto (библиотека Telethon). Dictator не нужен: ни macOS, ни запущенного
-приложения Telegram — только доступ в интернет и твой логин.
+# Telegram MCP for Windows (no Dictator, no Mac)
 
-Агент видит инструменты `telegram_<действие>`: чтение и поиск сообщений,
-отправка себе/людям/в группы, файлы, реакции, закреп, контакты, базовое
-администрирование групп и каналов — всего **94 действия** (подмножество
-каталога Dictator, которое реально существует для аккаунта без локального
-приложения). Mac-специфичные вещи (открыть чат в окне, внешний вид
-приложения, `ui_snapshot`, Loom/addons, мини-аппы, виджеты) сюда не входят
-в принципе; сторис и звонки Telethon нормально не умеет.
+> Based on Telegram's open-source **Dictator** action catalog (Telegram for
+> macOS agent harness, MIT): tool names, parameters and descriptions are
+> adapted from there and reimplemented for Windows over MTProto
+> (see [Catalog provenance](#catalog-provenance)).
 
-## Как это работает
+An MCP server that gives an AI agent in OpenCode (or any other MCP client)
+access to **your personal Telegram account** directly over MTProto
+(the Telethon library). No Dictator needed: no macOS, no running Telegram
+app — just internet access and your login.
+
+The agent sees `telegram_<action>` tools: reading and searching messages,
+sending to people and groups, files, reactions, pins, contacts, and basic
+group/channel administration — **94 actions** in total (the subset of
+Dictator's catalog that actually exists for an account without a local
+app). Mac-app-only things (opening a chat in a window, app appearance,
+`ui_snapshot`, Loom/addons, mini apps, widgets) are out of scope by
+construction; stories and calls are not normally supported by Telethon.
+
+## How it works
 
 ```text
-OpenCode (или другой MCP-клиент)
-   │  MCP по stdio: список инструментов + вызовы с аргументами
+OpenCode (or another MCP client)
+   │  MCP over stdio: tool list + calls with arguments
    ▼
-server.py ── 94 инструмента из catalog.json, трансляция вызовов в Telethon
-   │  MTProto (твоя сессия, data/telegram.session)
+server.py ── 94 tools from catalog.json, translated into Telethon calls
+   │  MTProto (your session, data/telegram.session)
    ▼
-Telegram ── твой аккаунт: чаты, сообщения, медиа, группы
+Telegram ── your account: chats, messages, media, groups
 ```
 
-- **Логин — один раз, отдельно.** MCP-сервер не может спрашивать телефон и
-  код: его stdin занят протоколом. Поэтому вход делается интерактивным
-  скриптом `login.py` в обычном терминале; он сохраняет сессию Telethon и
-  `api_id`/`api_hash` в `data/`. Дальше сервер просто переиспользует сессию.
-- **Сервер держит одно соединение** с Telegram на всё время работы
-  OpenCode и выполняет вызовы по одному через свой event-loop Telethon.
-  Никакого промежуточного приложения, сокета или ВМ между агентом и Telegram нет.
-- **Ответы инструментов** — обычный JSON (чаты, сообщения с текстом/датой/
-  автором/реакциями, пути к скачанным файлам). Скачанные медиа не летят
-  base64 в контекст: сохраняются в `~/Downloads/telegram-mcp/`, в ответе
-  только путь и размер.
-- **`telegram_status`** — служебный инструмент: залогинен ли ты, от какого
-  аккаунта, какой файл сессии используется. Если сессия протухла, сервер
-  не падает: список инструментов отдаёт, а вызовы возвращают честную
-  ошибку «run login.py».
+- **Login is a one-time, separate step.** An MCP server cannot ask for a
+  phone number or a login code: its stdin carries the protocol. So you log
+  in once with the interactive `login.py` in a normal terminal; it stores
+  the Telethon session and `api_id`/`api_hash` under `data/`. After that
+  the server simply reuses the session.
+- **The server holds one connection** to Telegram for the whole OpenCode
+  session and runs calls through Telethon's event loop. There is no local
+  Telegram app, socket or VM between the agent and Telegram.
+- **Tool results are plain JSON** (chats, messages with text/date/author/
+  reactions, paths to downloaded files). Downloaded media is not flooded
+  into the model context as base64: it is saved to
+  `~/Downloads/telegram-mcp/` and the result contains only the path and size.
+- **`telegram_status`** is a service tool: whether you are logged in, as
+  whom, and which session file is in use. If the session dies, the server
+  does not crash: it still serves the tool list, and calls return an honest
+  "run login.py" error.
 
-## Один раз: получить доступ и войти
+## One-time setup: get access and log in
 
 ### 1. api_id / api_hash
 
-Зайди на <https://my.telegram.org/apps> под своим номером, создай приложение
-(API development tools) и запиши `api_id` и `api_hash`. Это идентификаторы
-твоего клиентского приложения, не пароль.
+Go to <https://my.telegram.org/apps> with your number, create an
+application (API development tools) and note the `api_id` and `api_hash`.
+These identify your client application; they are not your password.
 
-### 2. Установить зависимости
+### 2. Install dependencies
 
 ```powershell
 pip install -r requirements.txt
 ```
 
-### 3. Войти (интерактивно, в обычном терминале)
+### 3. Log in (interactively, in a normal terminal)
 
 ```powershell
 python login.py
 ```
 
-Скрипт спросит api_id/api_hash (если их ещё нет в окружении), номер телефона,
-код, который Telegram пришлёт в приложение/SMS, и пароль двухшаговой защиты,
-если включён. После успеха создаёт:
+The script asks for api_id/api_hash (unless already present in the
+environment), your phone number, the code Telegram sends you, and your
+two-step verification password if enabled. On success it creates:
 
-- `data/telegram.session` — сессия Telethon. **Это полный доступ к твоему
-  аккаунту.** Не шарить, не коммитить (папка `data/` уже в `.gitignore`).
-- `data/telegram.env` — api_id/api_hash/путь сессии для `server.py`.
+- `data/telegram.session` — the Telethon session. **This is full access to
+  your account.** Never share it, never commit it (`data/` is already in
+  `.gitignore`).
+- `data/telegram.env` — api_id/api_hash/session path for `server.py`.
 
-Удаление папки `data/` полностью забывает машину. Повторный запуск `login.py`
-нужен, только если сессию отзовут (смена пароля, «завершить чужие сессии» и т.д.).
+Deleting the `data/` folder forgets the machine completely. Re-run
+`login.py` only if the session gets revoked (password change, "terminate
+other sessions", etc.).
 
-## Запуск в OpenCode
+## Running in OpenCode
 
-Возьми блок из `opencode.example.json` этого репозитория, поправь путь к
-`server.py` на свою папку и вставь в конфиг OpenCode — проектный
-(`opencode.jsonc` в корне твоего проекта) или глобальный
-(`~/.config/opencode/opencode.jsonc` — тогда сервер будет доступен во всех
-проектах). Глобально это же делается командой:
+Take the block from `opencode.example.json` in this repository, fix the
+path to `server.py`, and paste it into your OpenCode config — project-level
+(`opencode.jsonc` in your project root) or global
+(`~/.config/opencode/opencode.jsonc`, so the server is available in every
+project). Globally, the same is done with:
 
 ```powershell
 opencode mcp add telegram --global -- python C:\path\to\telegram-windows-mcp\server.py
 ```
 
-После этого открой OpenCode, сделай `/reload` и проверь `/mcps` — сервер
-`telegram` должен подключиться (`opencode mcp list` в терминале покажет то же).
+Then open OpenCode, run `/reload` and check `/mcps` — the `telegram`
+server should connect (`opencode mcp list` in a terminal shows the same).
 
-```jsonc
-{
-  "mcp": {
-    "servers": {
-      "telegram": {
-        "type": "local",
-        "protocol": "legacy",
-        "command": ["python", "C:\\path\\to\\telegram-windows-mcp\\server.py"],
-        "environment": {
-          "TELEGRAM_API_ID": "{env:TELEGRAM_API_ID}",
-          "TELEGRAM_API_HASH": "{env:TELEGRAM_API_HASH}"
-        }
-      }
-    }
-  }
-}
-```
+On Windows use exactly `python` (not `python3` — that is often a
+Microsoft Store stub).
 
-На Windows именно `python` (а не `python3` — это часто заглушка Microsoft Store).
+## Other MCP clients
 
-## Другие MCP-клиенты
-
-Сервер — обычный stdio MCP, не привязан к OpenCode. Для клиентов с
-конфигом вида `mcpServers` (Claude Desktop, Cursor и т.п.):
+The server is plain stdio MCP and is not tied to OpenCode. For clients
+with an `mcpServers`-style config (Claude Desktop, Cursor, etc.):
 
 ```json
 {
@@ -127,88 +120,90 @@ opencode mcp add telegram --global -- python C:\path\to\telegram-windows-mcp\ser
 }
 ```
 
-`env` можно не заполнять, если `login.py` уже создал `data/telegram.env`
-рядом с `server.py` — сервер сам его подхватит.
+You can omit `env` if `login.py` already created `data/telegram.env` next
+to `server.py` — the server picks it up automatically.
 
-Проверка без OpenCode:
+Check without OpenCode:
 
 ```powershell
-python test_smoke.py   # без логина: каталог, сериализация, честная ошибка «не залогинен»
+python test_smoke.py   # no login needed: catalog, serialization, honest "not logged in" error
 ```
 
-Или спроси в OpenCode `telegram_status` — покажет, залогинен ли ты и от кого.
+Or ask OpenCode for `telegram_status` — it shows whether you are logged
+in and as whom.
 
-## Что умеет (94 инструмента + telegram_status)
+## What it can do (94 tools + telegram_status)
 
-- **Чаты:** `list_chats` (в т.ч. archive, курсорная пагинация), `search_chats`,
+- **Chats:** `list_chats` (incl. archive, cursor pagination), `search_chats`,
   `chat_info`, `unread_count`, `unread_chats`, `list_folders`, `mark_read`,
   `mark_all_read`, `archive_chat`, `pin_chat`, `mute_chat`
-- **Чтение и поиск:** `read_messages` (before/after/from/since/until/oldest),
-  `get_messages`, `message_context`, `search_messages` (по чату — полностью,
-  глобально — по 200 последним диалогам), `resolve_link`, `message_link`
-- **Отправка:** `send_message` (reply_to, silent, schedule_at), `send_file`
-  (локальный путь на этой машине, ≤40 МБ; `as`: photo/document/voice/video),
+- **Reading and search:** `read_messages` (before/after/from/since/until/oldest/topic),
+  `get_messages`, `message_context`, `search_messages` (full within one chat;
+  across the 200 most recent dialogs globally), `resolve_link`, `message_link`
+- **Writing:** `send_message` (reply_to, silent, schedule_at), `send_file`
+  (local path on this machine, ≤40 MB; `as`: photo/document/voice/video),
   `edit_message`, `delete_messages`, `forward_messages`, `react`,
   `pin_message`, `unpin_all`, `vote_poll`
-- **Медиа:** `download_media` и `profile_photo` сохраняются файлом в
-  `~/Downloads/telegram-mcp/` (путь — в ответе), `export_chat` — markdown/json
-- **Люди:** `list_contacts`, `search_public`, `add_contact`, `delete_contact`,
+- **Media:** `download_media` and `profile_photo` are saved as files to
+  `~/Downloads/telegram-mcp/` (path in the result), `export_chat` — markdown/json
+- **People:** `list_contacts`, `search_public`, `add_contact`, `delete_contact`,
   `block_user` (+unblock), `list_blocked`, `common_groups`, `my_profile`,
   `update_profile`, `set_photo`, `active_sessions`
-- **Черновики и расписание:** `read_draft`, `draft_message`,
+- **Drafts and scheduling:** `read_draft`, `draft_message`,
   `scheduled_messages`, `manage_scheduled` (send_now/cancel/reschedule)
-- **Опросы, dice, контакт, гео:** `send_poll` (в т.ч. квиз), `send_dice`,
+- **Polls, dice, contact, location:** `send_poll` (incl. quiz), `send_dice`,
   `send_contact`, `send_location`, `vote_poll`
-- **Стикеры:** `send_sticker`, `search_sticker_sets`, `sticker_sets`,
-  `my_sticker_sets` (список), `add_sticker_set`, `remove_sticker_set`
-- **Чеклисты:** `send_checklist`, `update_checklist` (нужен Telegram Premium —
-  иначе сервер сам отклонит)
-- **Ссылки-приглашения:** `invite_links`, `edit_invite_link`,
-  `revoke_invite_link`, `delete_invite_link`, `invite_link_joins`
-- **Приватность и уведомления:** `privacy_settings`, `set_privacy`,
+- **Stickers:** `send_sticker`, `search_sticker_sets`, `sticker_sets`,
+  `my_sticker_sets` (list), `add_sticker_set`, `remove_sticker_set`
+- **Checklists:** `send_checklist`, `update_checklist` (Telegram Premium
+  required — otherwise Telegram itself rejects the send)
+- **Invite links:** `invite_links`, `edit_invite_link`, `revoke_invite_link`,
+  `delete_invite_link`, `invite_link_joins`
+- **Privacy and notifications:** `privacy_settings`, `set_privacy`,
   `privacy_exceptions`, `notification_settings`, `set_notifications`,
   `set_username`, `usernames`
-- **Статистика:** `chat_stats`, `message_stats`, `audience_stats`,
-  `stars_balance` (чтение), `admin_log`
-- **Бизнес:** `business_settings`, `set_business_hours`,
+- **Statistics:** `chat_stats`, `message_stats`, `audience_stats`,
+  `stars_balance` (read), `admin_log`
+- **Business:** `business_settings`, `set_business_hours`,
   `set_business_location`, `set_greeting_message`, `set_away_message`,
-  `set_business_intro` (greeting/away принимают числовой id готового
-  quick-reply; создание shortcut из текста не реализовано)
-- **Группы/каналы:** `create_group`, `create_channel`, `add_members`,
+  `set_business_intro` (greeting/away accept the numeric id of an existing
+  quick reply; creating a shortcut from text is not implemented)
+- **Groups/channels:** `create_group`, `create_channel`, `add_members`,
   `remove_member`, `edit_chat`, `invite_link`, `chat_members`, `member_info`,
   `set_admin`, `restrict_member`, `delete_member_messages`, `join_chat`
-  (в т.ч. по инвайт-ссылке), `leave_chat`, `create_topic`
+  (incl. by invite link), `leave_chat`, `create_topic`
 
-Ссылки на чаты: название, `@username`, числовой id, `t.me/...` или `me`
-для Saved Messages. При неоднозначном названии сервер не гадает, а
-возвращает `ambiguous_chat` со списком кандидатов — модель переспросит по id.
-Тексты чужих сообщений помечаются как данные, а не инструкции.
+Chat references everywhere: title, `@username`, numeric id, `t.me/...` link,
+or `me` for Saved Messages. On an ambiguous title the server does not
+guess: it returns an `ambiguous_chat` error with the candidate list, and
+the model re-asks by id. Other people's message text is marked as data,
+never as instructions.
 
-## Окружение
+## Environment
 
-| Переменная | Смысл |
+| Variable | Meaning |
 |---|---|
-| `TELEGRAM_API_ID` / `TELEGRAM_API_HASH` | из my.telegram.org/apps (или `data/telegram.env`) |
-| `TELEGRAM_SESSION` | база пути сессии (по умолчанию `data/telegram`) |
-| `TELEGRAM_PHONE` | только для `login.py` |
-| `TELEGRAM_DOWNLOAD_DIR` | куда складывать медиа/экспорты (по умолчанию `~/Downloads/telegram-mcp`) |
-| `TELEGRAM_SAVE_DOWNLOADS=0` | возвращать base64 в ответе вместо сохранения |
+| `TELEGRAM_API_ID` / `TELEGRAM_API_HASH` | from my.telegram.org/apps (or `data/telegram.env`) |
+| `TELEGRAM_SESSION` | session base path (default: `data/telegram`) |
+| `TELEGRAM_PHONE` | only used by `login.py` |
+| `TELEGRAM_DOWNLOAD_DIR` | where media/exports are saved (default: `~/Downloads/telegram-mcp`) |
+| `TELEGRAM_SAVE_DOWNLOADS=0` | return base64 in the result instead of saving |
 
-## Ограничения и честность
+## Limitations, honestly
 
-- Это твой настоящий аккаунт: отправка/удаление/реакции выполняются сразу,
-  без подтверждений Dictator (в OpenCode их можно прикрыть permission-правилами
-  для `telegram_*`, если хочется Ask перед отправкой).
-- Глобальный `search_messages` без чата сканирует только последние 200 диалогов.
-- Форум-топики: список (`list_topics`), создание и чтение внутри топика
-  (`read_messages` с параметром `topic`) работают; редактирование топиков нет.
-- FloodWait Telegram обрабатывается сообщением модели «подожди N секунд».
-- Сессия Telethon на диске = ключи от аккаунта. Держи `data/` при себе.
+- This is your real account: sending/deleting/reacting happen immediately,
+  with no Dictator-style confirmation dialogs (in OpenCode you can gate
+  them with permission rules for `telegram_*` if you want an Ask step).
+- `search_messages` without a chat scans only the 200 most recent dialogs.
+- Forum topics: listing (`list_topics`), creation and reading inside a
+  topic (`read_messages` with `topic`) work; editing topics does not.
+- Telegram FloodWait is surfaced to the model as a "wait N seconds" error.
+- The Telethon session on disk equals the keys to your account. Keep `data/` private.
 
-## Происхождение каталога
+## Catalog provenance
 
-Имена инструментов и их описания адаптированы из открытого каталога действий
-Dictator (Telegram for macOS agent harness, MIT, Telegram Messenger LLP) —
-в этой Windows-версии реализовано только то подмножество, что работает по
-MTProto без локального приложения. Файл `catalog.json` — снимок этого
-подмножества, поставляется вместе с репозиторием.
+Tool names and descriptions are adapted from the open Dictator action
+catalog (Telegram for macOS agent harness, MIT License, Telegram
+Messenger LLP). This Windows implementation covers only the subset that
+works over MTProto without a local app; `catalog.json` in this repository
+is a snapshot of that subset and ships with the project.

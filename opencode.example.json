@@ -1,0 +1,16 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      "telegram": {
+        "type": "local",
+        "protocol": "legacy",
+        "command": ["python", "C:\\path\\to\\telegram-windows-mcp\\server.py"],
+        "environment": {
+          "TELEGRAM_API_ID": "{env:TELEGRAM_API_ID}",
+          "TELEGRAM_API_HASH": "{env:TELEGRAM_API_HASH}"
+        }
+      }
+    }
+  }
+}

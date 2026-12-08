@@ -1,0 +1,9 @@
+data/
+*.session
+*.session-journal
+telegram.env
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store

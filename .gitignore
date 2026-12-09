@@ -4,6 +4,7 @@ data/
 telegram.env
 __pycache__/
 *.py[cod]
+*.bak-*
 .venv/
 venv/
 .DS_Store

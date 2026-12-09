@@ -27,8 +27,12 @@ import asyncio
 import base64
 import json
 import os
+import secrets
 import sys
 import threading
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -352,6 +356,12 @@ class BackendError(Exception):
 # Telethon backend (MCP loop is sync; Telethon runs on its own event loop)
 # --------------------------------------------------------------------------
 
+def _session_path():
+    return os.environ.get("TELEGRAM_SESSION", "").strip() or str(
+        DATA_DIR / "telegram"
+    )
+
+
 class MtprotoBackend:
     kind = "mtproto"
 
@@ -368,10 +378,7 @@ class MtprotoBackend:
 
         api_id = os.environ.get("TELEGRAM_API_ID", "").strip()
         api_hash = os.environ.get("TELEGRAM_API_HASH", "").strip()
-        session = os.environ.get("TELEGRAM_SESSION", "").strip() or str(
-            DATA_DIR / "telegram"
-        )
-        self.session = session
+        self.session = _session_path()
         if not api_id or not api_hash:
             self.reason = (
                 "TELEGRAM_API_ID/TELEGRAM_API_HASH are not set. Get them at "
@@ -396,18 +403,47 @@ class MtprotoBackend:
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
 
+        async def _disconnect_quietly():
+            if self.client is not None:
+                try:
+                    await self.client.disconnect()
+                except Exception:  # noqa: BLE001
+                    pass
+                self.client = None
+
         async def _connect():
-            self.client = self._client_factory(
-                self.session, self._api_id, self._api_hash
-            )
-            await self.client.connect()
-            if await self.client.is_user_authorized():
-                self.ready = True
-            else:
+            attempt = 0
+            while True:
+                attempt += 1
+                try:
+                    self.client = self._client_factory(
+                        self.session, self._api_id, self._api_hash
+                    )
+                    await self.client.connect()
+                    if await self.client.is_user_authorized():
+                        self.ready = True
+                        self.reason = None
+                        return
+                except Exception as e:  # noqa: BLE001
+                    # e.g. sqlite "database is locked" while another
+                    # Telethon process owns the session file. Retry with
+                    # backoff instead of giving up permanently: this
+                    # instance used to stay broken until the MCP server
+                    # was restarted by hand.
+                    self.reason = (
+                        f"cannot connect to Telegram: {e} "
+                        f"(attempt {attempt}, retrying)"
+                    )
+                    self._connect_event.set()
+                    await _disconnect_quietly()
+                    await asyncio.sleep(5)
+                    continue
                 self.reason = (
                     "session exists but is not authorized (or does not exist). "
                     "Run: python login.py"
                 )
+                await _disconnect_quietly()
+                return
 
         try:
             self.loop.run_until_complete(_connect())
@@ -2579,8 +2615,230 @@ class MtprotoBackend:
         return {"updated": True}
 
 
+# ---------------------------------------------------------------------------
+# Shared local backend (one Telethon owner for all MCP frontend processes)
+#
+# OpenCode spawns one local MCP process per directory for legacy servers,
+# even with "pool": true (OpenCode only shares 2026-07-28 connections).
+# Telethon's sqlite session allows only one writer, so extra frontends
+# used to die permanently with "database is locked". Fix: the first
+# frontend to take an OS file lock owns the Telethon session and serves
+# RPC on loopback; other frontends proxy every call to it, and take
+# over (promotion) if the owner exits.
+# ---------------------------------------------------------------------------
+
+_BACKEND_KEEP = {}
+
+
+def _backend_lock_path(session):
+    return session + ".backend.lock"
+
+
+def _backend_state_path(session):
+    return session + ".backend.json"
+
+
+def _try_acquire_backend_lock(session):
+    """Return the open lock handle if this process became backend owner."""
+    path = _backend_lock_path(session)
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    handle = open(path, "a+", encoding="utf-8")
+    try:
+        handle.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    handle.seek(0)
+    handle.write(str(os.getpid()))
+    handle.flush()
+    return handle
+
+
+def _start_backend_rpc(owner, session):
+    token = secrets.token_hex(16)
+    state_path = _backend_state_path(session)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):  # noqa: A003 - stdlib name
+            pass
+
+        def _reply(self, code, payload):
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            if self.path != "/health":
+                return self._reply(404, {"ok": False, "error": "not found"})
+            return self._reply(200, {"ok": True, "ready": bool(owner.ready)})
+
+        def do_POST(self):
+            if self.path not in ("/call", "/status"):
+                return self._reply(404, {"ok": False, "error": "not found"})
+            auth = self.headers.get("Authorization", "")
+            if not secrets.compare_digest(auth, "Bearer " + token):
+                return self._reply(401, {"ok": False, "error": "bad token"})
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                payload = json.loads(
+                    self.rfile.read(length).decode("utf-8") or "{}"
+                )
+            except Exception as e:  # noqa: BLE001
+                return self._reply(
+                    400, {"ok": False, "error": f"bad request: {e}"}
+                )
+            try:
+                if self.path == "/status":
+                    result = owner.status()
+                else:
+                    result = owner.call(
+                        payload.get("action", ""), payload.get("params") or {}
+                    )
+            except BackendError as e:
+                return self._reply(200, {"ok": False, "error": str(e)})
+            except Exception as e:  # noqa: BLE001
+                return self._reply(200, {"ok": False, "error": repr(e)})
+            return self._reply(200, {"ok": True, "result": result})
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    tmp_path = state_path + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump({"port": port, "token": token, "pid": os.getpid()}, f)
+    os.replace(tmp_path, state_path)
+    _BACKEND_KEEP["rpc_server"] = server
+    _BACKEND_KEEP["rpc_token"] = token
+    log(f"backend owner serving rpc on 127.0.0.1:{port} pid={os.getpid()}")
+    return server
+
+
+def _backend_rpc_request(session, path, payload, timeout):
+    with open(_backend_state_path(session), encoding="utf-8") as f:
+        state = json.load(f)
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{state['port']}{path}",
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": "Bearer " + state["token"],
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+class RemoteBackend:
+    """Proxy to the MCP process that owns the Telethon session."""
+
+    kind = "mtproto-remote"
+
+    def __init__(self, session):
+        self.session = session
+        self._local = None
+
+    def _rpc(self, path, payload, timeout):
+        reply = _backend_rpc_request(self.session, path, payload, timeout)
+        if not reply.get("ok"):
+            raise BackendError(reply.get("error") or "backend rpc failed")
+        return reply.get("result")
+
+    def _promote(self):
+        handle = _try_acquire_backend_lock(self.session)
+        if handle is None:
+            return None
+        log("promoting to backend owner after previous owner exited")
+        _BACKEND_KEEP["lock"] = handle
+        local = MtprotoBackend()
+        _start_backend_rpc(local, self.session)
+        self._local = local
+        return local
+
+    def call(self, action, params):
+        if self._local is not None:
+            return self._local.call(action, params)
+        timeout = (
+            FILE_TIMEOUT + 60
+            if action in ("send_file", "download_media")
+            else CALL_TIMEOUT + 30
+        )
+        try:
+            return self._rpc(
+                "/call", {"action": action, "params": params}, timeout
+            )
+        except BackendError:
+            raise
+        except Exception as e:  # noqa: BLE001 - owner gone or unreachable
+            local = self._promote()
+            if local is not None:
+                return local.call(action, params)
+            try:
+                return self._rpc(
+                    "/call", {"action": action, "params": params}, timeout
+                )
+            except BackendError:
+                raise
+            except Exception:  # noqa: BLE001
+                raise BackendError(f"Telegram backend unavailable: {e}")
+
+    def status(self):
+        if self._local is not None:
+            return self._local.status()
+        try:
+            result = self._rpc("/status", {}, CALL_TIMEOUT + 30)
+            if isinstance(result, dict):
+                result = dict(result)
+                result["shared_backend"] = True
+            return result
+        except BackendError as e:
+            return {
+                "backend": "mtproto-remote",
+                "session": self.session,
+                "authorized": False,
+                "error": str(e),
+            }
+        except Exception as e:  # noqa: BLE001 - owner gone or unreachable
+            local = self._promote()
+            if local is not None:
+                return local.status()
+            return {
+                "backend": "mtproto-remote",
+                "session": self.session,
+                "authorized": False,
+                "error": f"Telegram backend unavailable: {e}",
+            }
+
+
+def _make_backend():
+    session = _session_path()
+    handle = _try_acquire_backend_lock(session)
+    if handle is not None:
+        _BACKEND_KEEP["lock"] = handle
+        local = MtprotoBackend()
+        try:
+            _start_backend_rpc(local, session)
+        except Exception as e:  # noqa: BLE001
+            log("backend rpc start failed:", repr(e))
+        return local
+    log("backend owned by another MCP process; proxying calls to it")
+    return RemoteBackend(session)
+
+
 try:
-    BACKEND = MtprotoBackend()
+    BACKEND = _make_backend()
 except Exception as e:  # noqa: BLE001 - tools/list must still work
     BACKEND = None
     log("backend init failed:", repr(e))
